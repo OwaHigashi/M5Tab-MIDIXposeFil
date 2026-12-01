@@ -404,6 +404,9 @@ struct DeviceConfig {
   uint8_t pedalRelayChannel; // 1..16
   uint8_t pedalPrevCC;       // CC number = PREV (default 80, General Purpose 5)
   uint8_t pedalNextCC;       // CC number = NEXT (default 81, General Purpose 6)
+  // Two USB foot pedals: the one on the lower hub port is LEFT. ON swaps
+  // LEFT / RIGHT when the hub numbers its ports the other way round.
+  bool    pedalSwapLR;
 };
 static DeviceConfig g_config;
 
@@ -560,24 +563,38 @@ static volatile bool g_mp3EndedPending = false;
 // (stepping the transpose value repaints widgets). Signed accumulator:
 // +1 per NEXT press, -1 per PREV press.
 static volatile int  g_pedalStepPending = 0;
-// USB HID pedal presses, posted by the USB host task and drained by the UI
-// thread in press order (PREV / NEXT / SELECT must not be reordered).
-static const uint8_t PEDAL_EV_PREV   = 1;
-static const uint8_t PEDAL_EV_NEXT   = 2;
-static const uint8_t PEDAL_EV_SELECT = 3;
+// USB foot pedals: up to two 3-switch pedals, LEFT (L1 L2 L3) and RIGHT
+// (R1 R2 R3), switches counted from the left. The USB host task posts every
+// switch press as one byte — bit 4 = USB slot, bits 0..1 = switch 1..3 — and
+// the UI thread drains them in press order and maps the slot to its side.
 static QueueHandle_t g_pedalEventQueue = nullptr;
-// SELECT pedal is physically down right now (USB host task writes).
-static volatile bool g_usbHidSelectHeld = false;
+static const int     USB_HID_SLOTS = 2;
+// Holding a switch: L3 held PEDAL_LONG_HOLD_MS leaves preselect; in dual-
+// pedal SEQUENCE, R3 released before that = next pattern, held that long =
+// next mode. g_pedalHoldDownAt is the UI-thread millis() of a press still
+// being watched (0 = none), indexed [USB slot][switch 1..3].
+static constexpr uint32_t PEDAL_LONG_HOLD_MS = 3000;
+static const uint8_t PEDAL_HOLD_NONE        = 0;
+static const uint8_t PEDAL_HOLD_PRESEL_EXIT = 1;
+static const uint8_t PEDAL_HOLD_SEQ_R3      = 2;
+static uint32_t g_pedalHoldDownAt[USB_HID_SLOTS][4] = {};
+static uint8_t  g_pedalHoldAction[USB_HID_SLOTS][4] = {};
+// Serial `PEDAL DUAL ON|OFF|AUTO`: force the two-pedal (1) or one-pedal (0)
+// layout for bench checks whatever is plugged in; -1 (AUTO, the default)
+// follows the pedals actually mounted.
+static int8_t   g_pedalDualOverride = -1;
+// Last switch the UI thread acted on ("L1".."R3"), for STATUS.
+static char     g_pedalLastSwitch[3] = "--";
 
-// Pedal preselect mode (UI thread only). The first SELECT press arms it: a
-// red frame marks a target item, PREV / NEXT move the frame instead of
-// transposing, and SELECT jumps to the framed item in one go. Holding SELECT
-// for PEDAL_SELECT_EXIT_HOLD_MS drops back to plain step-by-step transposing.
-static constexpr uint32_t PEDAL_SELECT_EXIT_HOLD_MS = 3000;
+// Pedal preselect mode (UI thread only). A red frame marks the item the
+// next L3 press jumps to; the item left behind takes the red frame, so L3
+// toggles between two keys. One pedal: L3 arms it and L1 / L2 move the red
+// frame instead of transposing. Two pedals: L1 / R1 always transpose and
+// L2 / R2 move (and arm) the red frame. Holding L3 for PEDAL_LONG_HOLD_MS
+// drops the frame. Dual-pedal SEQUENCE has no red frame.
 static bool        g_preselActive = false;
 static DisplayMode g_preselMode   = DIRECT_MODE;  // mode g_preselIdx belongs to
 static int         g_preselIdx    = 0;            // SEQUENCE step, else slot in buildValueList()
-static uint32_t    g_pedalSelectDownAt = 0;       // millis() of the SELECT press being held, 0 = none
 
 class SmfLock {
   bool taken;
@@ -653,28 +670,35 @@ static TaskHandle_t             g_usbTask   = nullptr;
 // root port.
 #define USB_ROOT_FORCE_FS 1
 
-// Second device slot: a HID keyboard — in practice a USB foot pedal that
-// types cursor keys — sharing a hub with the MIDI keyboard. Left / Right step
-// the transpose value like the Core2 pedal relay does; Up drives the
-// preselect mode.
-static usb_device_handle_t      g_usbHidDevice     = nullptr;
-static volatile bool            g_usbHidMounted    = false;  // interface claimed
-static uint8_t                  g_usbHidClaimedItf = 0xFF;
-static uint8_t                  g_usbHidInEpAddr   = 0;
-static const int                USB_HID_IN_XFERS   = 2;
-static usb_transfer_t*          g_usbHidInXfers[USB_HID_IN_XFERS] = {};
-// Only alive while the SET_IDLE / SET_PROTOCOL setup sequence is in flight.
-static usb_transfer_t*          g_usbHidCtrlXfer   = nullptr;
-static uint8_t                  g_usbHidCtrlStage  = 0;
-static uint8_t                  g_usbHidPrevKeys[6] = {};    // keys held in the last report
+// Further device slots: up to USB_HID_SLOTS HID keyboards — in practice
+// 3-switch USB foot pedals typing cursor keys — sharing a hub with the MIDI
+// keyboard. A pedal on its own is the LEFT pedal; with two, the one on the
+// lower hub port is LEFT (config PedalSwapLR flips that). Everything but
+// `held` is touched by the USB host task only.
+static const int USB_HID_IN_XFERS = 2;
+struct UsbHidPedal {
+  usb_device_handle_t dev;          // nullptr = slot free
+  volatile bool       mounted;      // interface claimed
+  uint8_t             claimedItf;   // 0xFF = none
+  uint8_t             inEpAddr;
+  usb_transfer_t*     inXfers[USB_HID_IN_XFERS];
+  // Only alive while the SET_IDLE / SET_PROTOCOL setup sequence is in flight.
+  usb_transfer_t*     ctrlXfer;
+  uint8_t             ctrlStage;
+  // Boot-subclass interface: SET_PROTOCOL(boot) applies. Pedals often expose
+  // their keyboard as protocol 1 without the boot subclass; those stay in
+  // report protocol.
+  bool                boot;
+  uint8_t             prevKeys[6];  // keys held in the last report
+  volatile uint8_t    held;         // bit n set = switch n is down right now
+  uint8_t             port;         // parent hub port (0 = root port)
+  uint8_t             addr;         // USB address, tie-break for equal ports
+};
+static UsbHidPedal g_usbHid[USB_HID_SLOTS];
 // Surfaced via STATUS instead of logging per key: Serial output from the USB
 // host task would stall MIDI IN completion callbacks behind it.
 static volatile uint32_t        g_usbHidKeyCount   = 0;      // key-down edges seen
 static volatile uint8_t         g_usbHidLastKey    = 0;      // HID usage of the last one
-// Boot-subclass interface: SET_PROTOCOL(boot) applies. Pedals often expose
-// their keyboard as protocol 1 without the boot subclass; those stay in
-// report protocol.
-static bool                     g_usbHidBoot       = false;
 
 // Lock-free-ish ring buffer the USB task uses to hand raw MIDI bytes to the
 // main loop. processMIDIByte() touches Serial2 and global UI state, so it
@@ -702,6 +726,7 @@ static void drawDirectBtn(int i);
 static void drawInstantBtn(int i);
 static void drawInstantBtnsForValues(int8_t a, int8_t b);
 static void drawSeqSlot(int i);
+static void drawSeqPatternLabel();
 static void drawSeqSaveBtn();
 static void drawRangeBtn();
 static void drawAllOffBtn();
@@ -795,6 +820,9 @@ static bool saveSequencesToSD();
 static bool loadSequencesFromSD();
 static void setCurrentTransposeButton();
 static void shiftTransposeBy(int dir);
+static void enterTransposeMode(DisplayMode m);
+static void seqShiftPattern(int dir);
+static void seqAdjustStepValue(int step, int delta);
 static int buildValueList(int8_t* out);
 static bool preselOnItem(int idx);
 static bool preselOnValue(int8_t value);
@@ -1988,23 +2016,7 @@ static void drawSequence() {
   // Pattern nav row.
   drawRectBtn(seqPatLeft,  TFT_BLUE, COL_BTN_BDR, "<", COL_BTN_TXT, FONT_HUGE);
   drawRectBtn(seqPatRight, TFT_BLUE, COL_BTN_BDR, ">", COL_BTN_TXT, FONT_HUGE);
-
-  // Pattern label between the arrows.
-  Rect patLabel = {
-    seqPatLeft.x + seqPatLeft.w + 10,
-    seqPatLeft.y,
-    seqPatRight.x - (seqPatLeft.x + seqPatLeft.w) - 20,
-    seqPatLeft.h
-  };
-  M5.Display.fillRoundRect(patLabel.x, patLabel.y, patLabel.w, patLabel.h, 10, COL_NAVY);
-  M5.Display.drawRoundRect(patLabel.x, patLabel.y, patLabel.w, patLabel.h, 10, COL_BTN_BDR);
-  char patStr[24];
-  snprintf(patStr, sizeof(patStr), "Pattern %02d / %02d",
-           seqCurrentPattern + 1, SEQ_PATTERN_COUNT);
-  M5.Display.setFont(FONT_HUGE);
-  M5.Display.setTextColor(COL_VALUE, COL_NAVY);
-  M5.Display.setTextDatum(middle_center);
-  M5.Display.drawString(patStr, patLabel.x + patLabel.w / 2, patLabel.y + patLabel.h / 2);
+  drawSeqPatternLabel();
 
   drawSeqSaveBtn();
 
@@ -2030,6 +2042,26 @@ static void drawSequence() {
       M5.Display.fillTriangle(cx, cy + tri, cx - tri, cy - tri, cx + tri, cy - tri, COL_BTN_TXT);
     }
   }
+}
+
+// "Pattern nn / 16" label between the < > arrows. A pattern change repaints
+// this and the six value slots; nothing else on the SEQUENCE screen moves.
+static void drawSeqPatternLabel() {
+  Rect patLabel = {
+    seqPatLeft.x + seqPatLeft.w + 10,
+    seqPatLeft.y,
+    seqPatRight.x - (seqPatLeft.x + seqPatLeft.w) - 20,
+    seqPatLeft.h
+  };
+  M5.Display.fillRoundRect(patLabel.x, patLabel.y, patLabel.w, patLabel.h, 10, COL_NAVY);
+  M5.Display.drawRoundRect(patLabel.x, patLabel.y, patLabel.w, patLabel.h, 10, COL_BTN_BDR);
+  char patStr[24];
+  snprintf(patStr, sizeof(patStr), "Pattern %02d / %02d",
+           seqCurrentPattern + 1, SEQ_PATTERN_COUNT);
+  M5.Display.setFont(FONT_HUGE);
+  M5.Display.setTextColor(COL_VALUE, COL_NAVY);
+  M5.Display.setTextDatum(middle_center);
+  M5.Display.drawString(patStr, patLabel.x + patLabel.w / 2, patLabel.y + patLabel.h / 2);
 }
 
 // Value slot of one SEQUENCE step (the UP / DOWN arrows above and below it
@@ -4351,23 +4383,22 @@ static void usbMidiTeardown() {
 }
 
 // =================================================================
-//  USB HID keyboard (foot pedal) — second device behind a hub
+//  USB HID keyboards (foot pedals) — further devices behind the hub
 // =================================================================
-static const uint8_t USB_HID_KEY_SELECT = 0x52;  // Up Arrow
-
-// HID keyboard-page usage → pedal event (0 = not ours). Page-turner pedals
-// type cursor or paging keys; anything else only shows up in STATUS
-// (hid_last).
-static uint8_t usbHidKeyToEvent(uint8_t usage) {
+// HID keyboard-page usage → pedal switch 1..3, counted from the left (0 = not
+// ours). The pedals are programmed as ← / → / ↑; Page Up / Page Down count as
+// switches 1 / 2 because page-turner pedals send those. Anything else only
+// shows up in STATUS (hid_last).
+static uint8_t usbHidKeyToSwitch(uint8_t usage) {
   switch (usage) {
-    case 0x4F:  // Right Arrow
-    case 0x4E:  // Page Down
-      return PEDAL_EV_NEXT;
     case 0x50:  // Left Arrow
     case 0x4B:  // Page Up
-      return PEDAL_EV_PREV;
-    case USB_HID_KEY_SELECT:
-      return PEDAL_EV_SELECT;
+      return 1;
+    case 0x4F:  // Right Arrow
+    case 0x4E:  // Page Down
+      return 2;
+    case 0x52:  // Up Arrow
+      return 3;
     default:
       return 0;
   }
@@ -4375,9 +4406,10 @@ static uint8_t usbHidKeyToEvent(uint8_t usage) {
 
 // Keyboard report: [modifiers][reserved][key1..key6]. A report-protocol
 // keyboard may put a Report ID in front, which shows up as a 9-byte report.
-// Only key-down edges act, so auto-repeat and devices that ignore SET_IDLE
-// can't retrigger a step.
-static void usbHidHandleReport(const uint8_t* r, int len) {
+// Only key-down edges are posted, so auto-repeat and devices that ignore
+// SET_IDLE can't retrigger a switch.
+static void usbHidHandleReport(int slot, const uint8_t* r, int len) {
+  UsbHidPedal& s = g_usbHid[slot];
   if (len == 9) { ++r; --len; }
   if (len < 3) return;
   uint8_t keys[6] = {};
@@ -4385,63 +4417,72 @@ static void usbHidHandleReport(const uint8_t* r, int len) {
   if (n > 6) n = 6;
   memcpy(keys, r + 2, n);
   if (keys[0] == 0x01) return;  // ErrorRollOver: keep the previous key set
-  // Publish the SELECT hold state before its press event, so the UI thread
-  // never sees the event while the key still reads as released.
-  bool selectHeld = false;
+  // Publish which switches are down before posting their presses, so the UI
+  // thread never sees a press while its switch still reads as released.
+  uint8_t heldMask = 0;
   for (int a = 0; a < 6; ++a) {
-    if (keys[a] == USB_HID_KEY_SELECT) selectHeld = true;
+    uint8_t sw = usbHidKeyToSwitch(keys[a]);
+    if (sw != 0) heldMask |= (uint8_t)(1u << sw);
   }
-  g_usbHidSelectHeld = selectHeld;
+  s.held = heldMask;
   for (int a = 0; a < 6; ++a) {
     uint8_t k = keys[a];
     if (k < 0x04) continue;     // 0 = empty slot, 1..3 = error codes
-    bool held = false;
+    bool wasDown = false;
     for (int b = 0; b < 6; ++b) {
-      if (g_usbHidPrevKeys[b] == k) { held = true; break; }
+      if (s.prevKeys[b] == k) { wasDown = true; break; }
     }
-    if (held) continue;
+    if (wasDown) continue;
     g_usbHidLastKey  = k;
     g_usbHidKeyCount = g_usbHidKeyCount + 1;
-    uint8_t ev = usbHidKeyToEvent(k);
-    if (ev != 0 && g_pedalEventQueue) xQueueSend(g_pedalEventQueue, &ev, 0);
+    uint8_t sw = usbHidKeyToSwitch(k);
+    if (sw != 0 && g_pedalEventQueue) {
+      uint8_t ev = (uint8_t)((slot << 4) | sw);
+      xQueueSend(g_pedalEventQueue, &ev, 0);
+    }
   }
-  memcpy(g_usbHidPrevKeys, keys, sizeof(g_usbHidPrevKeys));
+  memcpy(s.prevKeys, keys, sizeof(s.prevKeys));
 }
 
-// Interrupt IN transfer completed. Runs in USB task context.
+// Interrupt IN transfer completed. Runs in USB task context; the transfer's
+// context carries its slot.
 static void usbHidInDoneCb(usb_transfer_t* t) {
   if (t == nullptr) return;
+  int slot = (int)(intptr_t)t->context;
+  if (slot < 0 || slot >= USB_HID_SLOTS) return;
   if (t->status == USB_TRANSFER_STATUS_COMPLETED && t->actual_num_bytes > 0) {
-    usbHidHandleReport(t->data_buffer, t->actual_num_bytes);
+    usbHidHandleReport(slot, t->data_buffer, t->actual_num_bytes);
   }
   // Same re-arm rule as usbMidiInDoneCb: never resubmit into a teardown.
-  if (g_usbHidMounted &&
+  if (g_usbHid[slot].mounted &&
       t->status != USB_TRANSFER_STATUS_NO_DEVICE &&
       t->status != USB_TRANSFER_STATUS_CANCELED) {
     usb_host_transfer_submit(t);
   }
 }
 
-static void usbHidStartInXfers() {
+static void usbHidStartInXfers(int slot) {
+  UsbHidPedal& s = g_usbHid[slot];
   for (int i = 0; i < USB_HID_IN_XFERS; ++i) {
-    if (g_usbHidInXfers[i] && usb_host_transfer_submit(g_usbHidInXfers[i]) != ESP_OK) {
-      Serial.printf("[USB] HID initial IN submit[%d] failed\n", i);
+    if (s.inXfers[i] && usb_host_transfer_submit(s.inXfers[i]) != ESP_OK) {
+      Serial.printf("[USB] HID%d initial IN submit[%d] failed\n", slot, i);
     }
   }
 }
 
 // Queue a no-data HID class request (SET_IDLE / SET_PROTOCOL) on the claimed
 // interface using the setup-sequence control transfer.
-static bool usbHidSendClassReq(uint8_t bRequest, uint16_t wValue) {
-  usb_setup_packet_t* setup = (usb_setup_packet_t*)g_usbHidCtrlXfer->data_buffer;
+static bool usbHidSendClassReq(int slot, uint8_t bRequest, uint16_t wValue) {
+  UsbHidPedal& s = g_usbHid[slot];
+  usb_setup_packet_t* setup = (usb_setup_packet_t*)s.ctrlXfer->data_buffer;
   setup->bmRequestType = USB_BM_REQUEST_TYPE_DIR_OUT | USB_BM_REQUEST_TYPE_TYPE_CLASS |
                          USB_BM_REQUEST_TYPE_RECIP_INTERFACE;
   setup->bRequest = bRequest;
   setup->wValue   = wValue;
-  setup->wIndex   = g_usbHidClaimedItf;
+  setup->wIndex   = s.claimedItf;
   setup->wLength  = 0;
-  g_usbHidCtrlXfer->num_bytes = sizeof(usb_setup_packet_t);
-  return usb_host_transfer_submit_control(g_usbClient, g_usbHidCtrlXfer) == ESP_OK;
+  s.ctrlXfer->num_bytes = sizeof(usb_setup_packet_t);
+  return usb_host_transfer_submit_control(g_usbClient, s.ctrlXfer) == ESP_OK;
 }
 
 // Setup sequence: SET_IDLE(0) → SET_PROTOCOL(boot), boot-subclass interfaces
@@ -4449,18 +4490,21 @@ static bool usbHidSendClassReq(uint8_t bRequest, uint16_t wValue) {
 // own completion, so it never outlives the sequence.
 static void usbHidCtrlDoneCb(usb_transfer_t* t) {
   if (t == nullptr) return;
+  int slot = (int)(intptr_t)t->context;
   // Not current = the device went away mid-setup and usbHidTeardown() left
   // this transfer for us to free.
-  if (g_usbHidMounted && t == g_usbHidCtrlXfer) {
+  if (slot >= 0 && slot < USB_HID_SLOTS &&
+      g_usbHid[slot].mounted && t == g_usbHid[slot].ctrlXfer) {
+    UsbHidPedal& s = g_usbHid[slot];
     bool alive = (t->status != USB_TRANSFER_STATUS_NO_DEVICE);
     // A STALL is fine — plenty of keyboards don't implement SET_IDLE.
-    if (alive && g_usbHidCtrlStage == 1 && g_usbHidBoot) {
-      g_usbHidCtrlStage = 2;
-      if (usbHidSendClassReq(0x0B /*SET_PROTOCOL*/, 0 /*boot*/)) return;
+    if (alive && s.ctrlStage == 1 && s.boot) {
+      s.ctrlStage = 2;
+      if (usbHidSendClassReq(slot, 0x0B /*SET_PROTOCOL*/, 0 /*boot*/)) return;
     }
-    g_usbHidCtrlXfer  = nullptr;
-    g_usbHidCtrlStage = 0;
-    if (alive) usbHidStartInXfers();
+    s.ctrlXfer  = nullptr;
+    s.ctrlStage = 0;
+    if (alive) usbHidStartInXfers(slot);
   }
   usb_host_transfer_free(t);
 }
@@ -4469,8 +4513,10 @@ static void usbHidCtrlDoneCb(usb_transfer_t* t) {
 // (class 0x03, protocol 0x01) that has an interrupt IN endpoint, preferring
 // one with the boot subclass. Other HID interfaces (mice, the vendor/config
 // collections programmable pedals carry) are left alone: without parsing the
-// report descriptor their reports can't be decoded.
-static bool usbHidClaimAndStart(const usb_config_desc_t* cfg) {
+// report descriptor their reports can't be decoded. g_usbHid[slot].dev
+// already holds the opened device.
+static bool usbHidClaimAndStart(int slot, const usb_config_desc_t* cfg) {
+  UsbHidPedal& s = g_usbHid[slot];
   const uint8_t* p = cfg->val;
   uint16_t total = cfg->wTotalLength;
   uint16_t i = 0;
@@ -4522,39 +4568,52 @@ static bool usbHidClaimAndStart(const usb_config_desc_t* cfg) {
 
   if (hidItfNum == 0xFF) return false;
 
-  esp_err_t err = usb_host_interface_claim(g_usbClient, g_usbHidDevice, hidItfNum, 0);
+  esp_err_t err = usb_host_interface_claim(g_usbClient, s.dev, hidItfNum, 0);
   if (err != ESP_OK) {
-    Serial.printf("[USB] HID interface_claim itf=%u err=0x%x\n",
-                  (unsigned)hidItfNum, (unsigned)err);
+    Serial.printf("[USB] HID%d interface_claim itf=%u err=0x%x\n",
+                  slot, (unsigned)hidItfNum, (unsigned)err);
     return false;
   }
 
   int allocated = 0;
   for (int k = 0; k < USB_HID_IN_XFERS; ++k) {
-    err = usb_host_transfer_alloc(inEpMps, 0, &g_usbHidInXfers[k]);
-    if (err != ESP_OK || g_usbHidInXfers[k] == nullptr) {
-      Serial.printf("[USB] HID transfer_alloc[%d] err=0x%x\n", k, (unsigned)err);
+    err = usb_host_transfer_alloc(inEpMps, 0, &s.inXfers[k]);
+    if (err != ESP_OK || s.inXfers[k] == nullptr) {
+      s.inXfers[k] = nullptr;
+      Serial.printf("[USB] HID%d transfer_alloc[%d] err=0x%x\n", slot, k, (unsigned)err);
       break;
     }
-    g_usbHidInXfers[k]->device_handle    = g_usbHidDevice;
-    g_usbHidInXfers[k]->bEndpointAddress = inEp;
-    g_usbHidInXfers[k]->callback         = usbHidInDoneCb;
-    g_usbHidInXfers[k]->context          = nullptr;
-    g_usbHidInXfers[k]->num_bytes        = inEpMps;
-    g_usbHidInXfers[k]->timeout_ms       = 0;
+    s.inXfers[k]->device_handle    = s.dev;
+    s.inXfers[k]->bEndpointAddress = inEp;
+    s.inXfers[k]->callback         = usbHidInDoneCb;
+    s.inXfers[k]->context          = (void*)(intptr_t)slot;
+    s.inXfers[k]->num_bytes        = inEpMps;
+    s.inXfers[k]->timeout_ms       = 0;
     ++allocated;
   }
   if (allocated == 0) {
-    usb_host_interface_release(g_usbClient, g_usbHidDevice, hidItfNum);
+    usb_host_interface_release(g_usbClient, s.dev, hidItfNum);
     return false;
   }
 
-  g_usbHidClaimedItf = hidItfNum;
-  g_usbHidInEpAddr   = inEp;
-  g_usbHidBoot       = boot;
-  memset(g_usbHidPrevKeys, 0, sizeof(g_usbHidPrevKeys));
-  g_usbHidMounted    = true;
-  Serial.printf("[USB] HID keyboard mounted itf=%u in_ep=0x%02x mps=%u %s\n",
+  // The hub port it hangs off decides which pedal is LEFT when two are in.
+  usb_device_info_t info;
+  if (usb_host_device_info(s.dev, &info) == ESP_OK) {
+    s.port = info.parent.port_num;
+    s.addr = info.dev_addr;
+  } else {
+    s.port = 0;
+    s.addr = 0;
+  }
+
+  s.claimedItf = hidItfNum;
+  s.inEpAddr   = inEp;
+  s.boot       = boot;
+  memset(s.prevKeys, 0, sizeof(s.prevKeys));
+  s.held       = 0;
+  s.mounted    = true;
+  Serial.printf("[USB] HID%d keyboard mounted port=%u addr=%u itf=%u in_ep=0x%02x mps=%u %s\n",
+                slot, (unsigned)s.port, (unsigned)s.addr,
                 (unsigned)hidItfNum, (unsigned)inEp, (unsigned)inEpMps,
                 boot ? "boot" : "report-protocol");
 
@@ -4563,56 +4622,57 @@ static bool usbHidClaimAndStart(const usb_config_desc_t* cfg) {
   // whatever the report descriptor says. usbHidCtrlDoneCb starts the IN
   // transfers once the sequence is through — or we start them right here if
   // the control transfer can't be set up.
-  if (usb_host_transfer_alloc(sizeof(usb_setup_packet_t), 0, &g_usbHidCtrlXfer) == ESP_OK &&
-      g_usbHidCtrlXfer != nullptr) {
-    g_usbHidCtrlXfer->device_handle    = g_usbHidDevice;
-    g_usbHidCtrlXfer->bEndpointAddress = 0;
-    g_usbHidCtrlXfer->callback         = usbHidCtrlDoneCb;
-    g_usbHidCtrlXfer->context          = nullptr;
-    g_usbHidCtrlXfer->timeout_ms       = 0;
-    g_usbHidCtrlStage = 1;
-    if (usbHidSendClassReq(0x0A /*SET_IDLE*/, 0)) return true;
-    usb_host_transfer_free(g_usbHidCtrlXfer);
+  if (usb_host_transfer_alloc(sizeof(usb_setup_packet_t), 0, &s.ctrlXfer) == ESP_OK &&
+      s.ctrlXfer != nullptr) {
+    s.ctrlXfer->device_handle    = s.dev;
+    s.ctrlXfer->bEndpointAddress = 0;
+    s.ctrlXfer->callback         = usbHidCtrlDoneCb;
+    s.ctrlXfer->context          = (void*)(intptr_t)slot;
+    s.ctrlXfer->timeout_ms       = 0;
+    s.ctrlStage = 1;
+    if (usbHidSendClassReq(slot, 0x0A /*SET_IDLE*/, 0)) return true;
+    usb_host_transfer_free(s.ctrlXfer);
   }
-  g_usbHidCtrlXfer  = nullptr;
-  g_usbHidCtrlStage = 0;
-  usbHidStartInXfers();
+  s.ctrlXfer  = nullptr;
+  s.ctrlStage = 0;
+  usbHidStartInXfers(slot);
   return true;
 }
 
-static void usbHidTeardown() {
+static void usbHidTeardown(int slot) {
+  UsbHidPedal& s = g_usbHid[slot];
   // Mark unmounted FIRST so the IN callback stops resubmitting if it races.
-  g_usbHidMounted = false;
+  s.mounted = false;
 
   // Same order as usbMidiTeardown(): quiesce the endpoint, release the
   // interface, then free the transfers.
-  if (g_usbHidDevice && g_usbHidInEpAddr != 0) {
-    usb_host_endpoint_halt(g_usbHidDevice, g_usbHidInEpAddr);
-    usb_host_endpoint_flush(g_usbHidDevice, g_usbHidInEpAddr);
-    usb_host_endpoint_clear(g_usbHidDevice, g_usbHidInEpAddr);
+  if (s.dev && s.inEpAddr != 0) {
+    usb_host_endpoint_halt(s.dev, s.inEpAddr);
+    usb_host_endpoint_flush(s.dev, s.inEpAddr);
+    usb_host_endpoint_clear(s.dev, s.inEpAddr);
   }
-  if (g_usbHidDevice && g_usbClient && g_usbHidClaimedItf != 0xFF) {
-    usb_host_interface_release(g_usbClient, g_usbHidDevice, g_usbHidClaimedItf);
+  if (s.dev && g_usbClient && s.claimedItf != 0xFF) {
+    usb_host_interface_release(g_usbClient, s.dev, s.claimedItf);
   }
   for (int i = 0; i < USB_HID_IN_XFERS; ++i) {
-    if (g_usbHidInXfers[i]) {
-      usb_host_transfer_free(g_usbHidInXfers[i]);
-      g_usbHidInXfers[i] = nullptr;
+    if (s.inXfers[i]) {
+      usb_host_transfer_free(s.inXfers[i]);
+      s.inXfers[i] = nullptr;
     }
   }
   // A control transfer that still exists is in flight by construction; drop
   // our reference and let usbHidCtrlDoneCb free it.
-  g_usbHidCtrlXfer  = nullptr;
-  g_usbHidCtrlStage = 0;
+  s.ctrlXfer  = nullptr;
+  s.ctrlStage = 0;
 
-  g_usbHidClaimedItf = 0xFF;
-  g_usbHidInEpAddr   = 0;
-  if (g_usbHidDevice) {
-    usb_host_device_close(g_usbClient, g_usbHidDevice);
-    g_usbHidDevice = nullptr;
+  s.claimedItf = 0xFF;
+  s.inEpAddr   = 0;
+  if (s.dev) {
+    usb_host_device_close(g_usbClient, s.dev);
+    s.dev = nullptr;
   }
-  memset(g_usbHidPrevKeys, 0, sizeof(g_usbHidPrevKeys));
-  g_usbHidSelectHeld = false;  // unplugged mid-press: no release report will come
+  memset(s.prevKeys, 0, sizeof(s.prevKeys));
+  s.held = 0;  // unplugged mid-press: no release report will come
 }
 
 // Called by the USB host stack when a device is attached or removed.
@@ -4632,18 +4692,21 @@ static void usbClientEventCb(const usb_host_client_event_msg_t* msg, void* /*arg
         usb_host_device_close(g_usbClient, dev);
         break;
       }
-      // One MIDI device and one HID keyboard at a time. Hubs, and anything
-      // arriving while its slot is taken, are closed again.
+      // One MIDI device and up to USB_HID_SLOTS HID keyboards (pedals).
+      // Hubs, and anything arriving while every slot it fits is taken, are
+      // closed again.
       bool claimed = false;
       if (!g_usbDevice) {
         g_usbDevice = dev;
         claimed = usbMidiClaimAndStart(cfg);
         if (!claimed) g_usbDevice = nullptr;
       }
-      if (!claimed && !g_usbHidDevice) {
-        g_usbHidDevice = dev;
-        claimed = usbHidClaimAndStart(cfg);
-        if (!claimed) g_usbHidDevice = nullptr;
+      for (int k = 0; !claimed && k < USB_HID_SLOTS; ++k) {
+        if (g_usbHid[k].dev) continue;
+        g_usbHid[k].dev = dev;
+        claimed = usbHidClaimAndStart(k, cfg);
+        if (!claimed) g_usbHid[k].dev = nullptr;
+        break;  // not a HID keyboard for one slot = not one for any
       }
       if (!claimed) usb_host_device_close(g_usbClient, dev);
       break;
@@ -4653,9 +4716,14 @@ static void usbClientEventCb(const usb_host_client_event_msg_t* msg, void* /*arg
       if (gone == g_usbDevice) {
         Serial.println("[USB] MIDI device gone");
         usbMidiTeardown();
-      } else if (gone == g_usbHidDevice) {
-        Serial.println("[USB] HID device gone");
-        usbHidTeardown();
+        break;
+      }
+      for (int k = 0; k < USB_HID_SLOTS; ++k) {
+        if (gone != nullptr && gone == g_usbHid[k].dev) {
+          Serial.printf("[USB] HID%d device gone\n", k);
+          usbHidTeardown(k);
+          break;
+        }
       }
       break;
     }
@@ -4709,9 +4777,13 @@ static bool startUsbHost() {
   usbRootForceFs();
 #endif
 
+  for (int k = 0; k < USB_HID_SLOTS; ++k) g_usbHid[k].claimedItf = 0xFF;
+
   usb_host_client_config_t clientCfg = {};
   clientCfg.is_synchronous   = false;
-  clientCfg.max_num_event_msg = 5;
+  // A hub plus three devices behind it announce themselves back to back at
+  // boot; leave room for all of them and a replug on top.
+  clientCfg.max_num_event_msg = 8;
   clientCfg.async.client_event_callback = usbClientEventCb;
   clientCfg.async.callback_arg          = nullptr;
   err = usb_host_client_register(&clientCfg, &g_usbClient);
@@ -4928,12 +5000,7 @@ static void handleToolbarTouch(int x, int y) {
     if (hit(modeTab[i], x, y)) {
       if (currentMode == (DisplayMode)i) return;
       sendAllNotesOff();
-      currentMode = (DisplayMode)i;
-      if (currentMode == DIRECT_MODE) setCurrentTransposeButton();
-      else if (currentMode == KEY_MODE) { selectedMajorKey = -1; selectedMinorKey = -1; }
-      else if (currentMode == SEQUENCE_MODE) {
-        handleTransposeChange(seqPatterns[seqCurrentPattern][seqCurrentStep]);
-      }
+      enterTransposeMode((DisplayMode)i);
       needToolbarRedraw = true;
       needContentRedraw = true;
       return;
@@ -4983,6 +5050,14 @@ static bool isXposeContentVisible() {
       && !g_srcPickerOpen;
 }
 
+// Single widgets may be painted right now: the XPOSE content is on screen and
+// no full / content repaint is pending. Right after a mode switch one is, and
+// a lone widget of the new mode would otherwise land on the old mode's screen
+// for a frame; the pending repaint draws everything, red frame included.
+static bool xposeWidgetPaintOk() {
+  return isXposeContentVisible() && !needFullRedraw && !needContentRedraw;
+}
+
 // PREV / NEXT walk a ring of "items": the SEQUENCE steps, or the slots of the
 // mode's value list.
 static int transposeItemCount() {
@@ -4991,13 +5066,20 @@ static int transposeItemCount() {
   return buildValueList(values);
 }
 
-// Item the nav is standing on right now.
-static int currentTransposeItem() {
+// Item holding the live transpose value, or -1 when that value is not on the
+// mode's ring (e.g. -9 picked on the KEY keyboard; the ring is -5..+6).
+static int liveTransposeItem() {
   if (currentMode == SEQUENCE_MODE) return seqCurrentStep;
   int8_t values[12];
   int n = buildValueList(values);
   for (int i = 0; i < n; i++) if (values[i] == transposeValue) return i;
-  return n / 2;
+  return -1;
+}
+
+// Item the nav is standing on right now (mid-ring when the value is off it).
+static int currentTransposeItem() {
+  int i = liveTransposeItem();
+  return (i >= 0) ? i : transposeItemCount() / 2;
 }
 
 static int stepTransposeItem(int idx, int dir) {
@@ -5010,7 +5092,7 @@ static int stepTransposeItem(int idx, int dir) {
 // highlight.
 static void selectTransposeItem(int newIdx) {
   if (newIdx < 0 || newIdx >= transposeItemCount()) return;
-  const bool xposeVisible = isXposeContentVisible();
+  const bool xposeVisible = xposeWidgetPaintOk();
   if (currentMode == SEQUENCE_MODE) {
     int oldStep = seqCurrentStep;
     seqCurrentStep = newIdx;
@@ -5055,7 +5137,7 @@ static void shiftTransposeBy(int dir) {
 // Repaint the widget of one item, e.g. after the preselect frame moved on or
 // off it.
 static void repaintTransposeItem(int idx) {
-  if (!isXposeContentVisible()) return;
+  if (!xposeWidgetPaintOk()) return;
   if (currentMode == DIRECT_MODE) {
     drawDirectBtn(idx);
   } else if (currentMode == SEQUENCE_MODE) {
@@ -5090,28 +5172,208 @@ static void preselExit() {
   needPartialUpdate = true;
 }
 
-// PREV / NEXT pedal, whatever it came from (USB HID or the Core2 relay).
+// Both pedals plugged in (or the layout forced from serial for bench checks).
+// A pedal on its own is always the LEFT one, whichever port it sits on.
+static bool pedalDualActive() {
+  if (g_pedalDualOverride >= 0) return g_pedalDualOverride != 0;
+  return g_usbHid[0].mounted && g_usbHid[1].mounted;
+}
+
+// Which pedal a USB slot holds: 0 = LEFT, 1 = RIGHT. A lone pedal is LEFT.
+// With two, the one on the lower hub port is LEFT (lower USB address on a
+// tie, e.g. pedals on two different hubs); config PedalSwapLR flips them.
+static_assert(USB_HID_SLOTS == 2, "usbHidSideOfSlot pairs slot 0 with slot 1");
+static int usbHidSideOfSlot(int slot) {
+  const UsbHidPedal& a = g_usbHid[slot];
+  const UsbHidPedal& b = g_usbHid[slot ^ 1];
+  if (!b.mounted) return 0;
+  bool first = (a.port != b.port) ? (a.port < b.port) : (a.addr < b.addr);
+  int side = first ? 0 : 1;
+  return g_config.pedalSwapLR ? (side ^ 1) : side;
+}
+
+// Dual-pedal SEQUENCE edits the sequence directly and has no red frame.
+static bool preselAllowed() {
+  return !(pedalDualActive() && currentMode == SEQUENCE_MODE);
+}
+
+// Keep the red frame in step with the mode on screen: a mode switch (tab,
+// overlay, R3) restarts it on the current item, and it goes away where it
+// isn't used (the right pedal arriving while SEQUENCE is up).
+static void preselSyncMode() {
+  if (!g_preselActive) return;
+  if (!preselAllowed()) { preselExit(); return; }
+  if (g_preselMode != currentMode) preselSetCursor(currentTransposeItem());
+}
+
+// PREV / NEXT with the one-pedal meaning (L1 / L2 of a lone pedal, the Core2
+// relay, serial PEDAL PREV / NEXT): move the red frame while it is up,
+// transpose one step otherwise.
 static void pedalStep(int dir) {
   if (g_preselActive) preselSetCursor(stepTransposeItem(g_preselIdx, dir));
   else                shiftTransposeBy(dir);
 }
 
-// SELECT pedal went down: arm preselect, or jump to the framed item. Acting
-// on the press rather than the release keeps the key change on the beat; the
-// frame stays so the next jump can be lined up straight away.
-static void pedalSelect(uint32_t now) {
-  g_pedalSelectDownAt = now ? now : 1;
-  if (g_preselActive) selectTransposeItem(g_preselIdx);
-  else                preselEnter();
+// Jump to the framed item; the item just left takes the frame, so the next
+// jump goes straight back (an A/B toggle between two keys). When the value
+// being left is not on the ring there is nothing to frame, and the frame
+// stays on the new item.
+static void preselJump() {
+  int target = g_preselIdx;
+  int from   = liveTransposeItem();
+  selectTransposeItem(target);
+  preselSetCursor(from >= 0 ? from : target);
+}
+
+// L3: raise the red frame on the current item, or jump to it. Acts on the
+// press, not the release, so the key change lands on the beat; a long hold
+// (PEDAL_LONG_HOLD_MS) then drops the frame.
+static void pedalSelect() {
+  if (g_preselActive)       preselJump();
+  else if (preselAllowed()) preselEnter();
+}
+
+// L2 / R2 with two pedals: move the red frame, raising it on the current
+// item first when it is down, so one press already marks the neighbour.
+static void preselNudge(int dir) {
+  if (!preselAllowed()) return;
+  if (!g_preselActive) {
+    g_preselActive = true;
+    g_preselMode   = currentMode;
+    g_preselIdx    = currentTransposeItem();
+  }
+  preselSetCursor(stepTransposeItem(g_preselIdx, dir));
+}
+
+// Switch the XPOSE sub-mode, doing what each mode needs on entry: DIRECT
+// lights the button of the live value, KEY drops the tapped-key highlight,
+// SEQUENCE applies its current step. Callers handle All Notes Off and
+// repainting.
+static void enterTransposeMode(DisplayMode m) {
+  currentMode = m;
+  if (m == DIRECT_MODE) setCurrentTransposeButton();
+  else if (m == KEY_MODE) { selectedMajorKey = -1; selectedMinorKey = -1; }
+  else if (m == SEQUENCE_MODE) handleTransposeChange(seqPatterns[seqCurrentPattern][seqCurrentStep]);
+}
+
+// R3: next XPOSE sub-mode, DIR → KEY → INST → SEQ → DIR. Unlike a tab tap it
+// sends no All Notes Off: a note held across the switch keeps the offset it
+// started with, so nothing hangs and nothing is cut mid-phrase. Ignored
+// while a CONFIG / BASE overlay is up.
+static void pedalCycleMode() {
+  if (currentMode > SEQUENCE_MODE) return;
+  enterTransposeMode((DisplayMode)(((int)currentMode + 1) % 4));
+  if (isXposeContentVisible()) {
+    needToolbarRedraw = true;
+    needContentRedraw = true;
+  }
+  preselSyncMode();
+}
+
+// Previous / next SEQUENCE pattern, starting on its first step (the < >
+// buttons, and L3 / R3 in dual-pedal SEQUENCE). Only the pattern label and
+// the six value slots change on screen.
+static void seqShiftPattern(int dir) {
+  seqCurrentPattern = (seqCurrentPattern + (dir < 0 ? SEQ_PATTERN_COUNT - 1 : 1)) % SEQ_PATTERN_COUNT;
+  seqCurrentStep = 0;
+  handleTransposeChange(seqPatterns[seqCurrentPattern][seqCurrentStep]);
+  needPartialUpdate = true;  // a red frame's target value may have changed
+  if (isSeqScreenVisible() && xposeWidgetPaintOk()) {
+    drawSeqPatternLabel();
+    for (int i = 0; i < SEQ_STEP_COUNT; i++) drawSeqSlot(i);
+  }
+}
+
+// Raise / lower the value of one SEQUENCE step and make it the current step
+// (its ▲ / ▼ buttons, and R1 / R2 on the current step in dual-pedal
+// SEQUENCE). Not saved to SD until SAVE, like the touch edits.
+static void seqAdjustStepValue(int step, int delta) {
+  if (step < 0 || step >= SEQ_STEP_COUNT) return;
+  int oldStep = seqCurrentStep;
+  seqPatterns[seqCurrentPattern][step] =
+      clampTranspose((int8_t)(seqPatterns[seqCurrentPattern][step] + delta));
+  seqCurrentStep = step;
+  handleTransposeChange(seqPatterns[seqCurrentPattern][step]);
+  needPartialUpdate = true;  // a red frame's target value may have changed
+  if (isSeqScreenVisible() && xposeWidgetPaintOk()) {
+    if (oldStep != step) drawSeqSlot(oldStep);
+    drawSeqSlot(step);
+  }
+}
+
+// One pedal switch went down. side 0 = LEFT, 1 = RIGHT; sw 1..3 counted from
+// the left. Returns what keeping it held does (PEDAL_HOLD_*).
+static uint8_t pedalPress(int side, int sw) {
+  preselSyncMode();
+  g_pedalLastSwitch[0] = side ? 'R' : 'L';
+  g_pedalLastSwitch[1] = (char)('0' + sw);
+  g_pedalLastSwitch[2] = '\0';
+
+  if (!pedalDualActive()) {
+    // One pedal: L1 / L2 step (or move the red frame), L3 raises / jumps.
+    if (sw == 1)      pedalStep(-1);
+    else if (sw == 2) pedalStep(+1);
+    else { pedalSelect(); return PEDAL_HOLD_PRESEL_EXIT; }
+    return PEDAL_HOLD_NONE;
+  }
+
+  if (currentMode == SEQUENCE_MODE) {
+    // Two pedals, SEQUENCE: the LEFT pedal walks the steps (L1 ◀, L2 ▶),
+    // the RIGHT one edits the current step (R1 ▲, R2 ▼), L3 / R3 flip the
+    // pattern ◀ ▶. R3 waits for its release, because held long it leaves
+    // SEQUENCE instead.
+    if (side == 0) {
+      if (sw == 1)      shiftTransposeBy(-1);
+      else if (sw == 2) shiftTransposeBy(+1);
+      else              seqShiftPattern(-1);
+      return PEDAL_HOLD_NONE;
+    }
+    if (sw == 1)      seqAdjustStepValue(seqCurrentStep, +1);
+    else if (sw == 2) seqAdjustStepValue(seqCurrentStep, -1);
+    else              return PEDAL_HOLD_SEQ_R3;
+    return PEDAL_HOLD_NONE;
+  }
+
+  // Two pedals, DIRECT / KEY / INSTANT: L1 / R1 transpose one step at once,
+  // L2 / R2 move the red frame, L3 jumps to it, R3 changes the mode.
+  if (side == 0) {
+    if (sw == 1)      shiftTransposeBy(-1);
+    else if (sw == 2) preselNudge(-1);
+    else { pedalSelect(); return PEDAL_HOLD_PRESEL_EXIT; }
+    return PEDAL_HOLD_NONE;
+  }
+  if (sw == 1)      shiftTransposeBy(+1);
+  else if (sw == 2) preselNudge(+1);
+  else              pedalCycleMode();
+  return PEDAL_HOLD_NONE;
+}
+
+// A watched press ended: released early (isLong false) or still held after
+// PEDAL_LONG_HOLD_MS (isLong true).
+static void pedalHoldEnd(uint8_t action, bool isLong) {
+  if (action == PEDAL_HOLD_PRESEL_EXIT) {
+    if (isLong && g_preselActive) preselExit();
+  } else if (action == PEDAL_HOLD_SEQ_R3) {
+    if (currentMode != SEQUENCE_MODE) return;  // a tab tap left SEQUENCE meanwhile
+    if (isLong) pedalCycleMode();
+    else        seqShiftPattern(+1);
+  }
+}
+
+// Serial PEDAL L1..R3 [LONG]: a press followed by its release, or by a long
+// hold. False when it names the RIGHT pedal and there is none.
+static bool pedalVirtualPress(int side, int sw, bool isLong) {
+  if (side == 1 && !pedalDualActive()) return false;
+  uint8_t act = pedalPress(side, sw);
+  if (act != PEDAL_HOLD_NONE) pedalHoldEnd(act, isLong);
+  return true;
 }
 
 // Apply pedal presses on the UI thread: relay steps queued by the MIDI task
 // (the accumulator collapses PREV+NEXT pairs, which is the same end state)
-// and USB HID pedal events in the order they were pressed.
+// and USB pedal switches in the order they were pressed.
 static void processPedalRelay() {
-  // A mode switch (tab tap, overlay) invalidates the cursor index: restart
-  // it on the current item of the mode now showing.
-  if (g_preselActive && g_preselMode != currentMode) preselSetCursor(currentTransposeItem());
+  preselSyncMode();
 
   // Take the whole accumulator in one atomic swap. The old read-then-subtract
   // could lose a step: the MIDI task may add one between the two halves on
@@ -5126,18 +5388,33 @@ static void processPedalRelay() {
   uint32_t now = millis();
   uint8_t ev;
   while (g_pedalEventQueue && xQueueReceive(g_pedalEventQueue, &ev, 0) == pdTRUE) {
-    if      (ev == PEDAL_EV_PREV)   pedalStep(-1);
-    else if (ev == PEDAL_EV_NEXT)   pedalStep(+1);
-    else if (ev == PEDAL_EV_SELECT) pedalSelect(now);
+    int slot = (ev >> 4) & 0x01;
+    int sw   = ev & 0x03;
+    if (sw == 0) continue;
+    // The same switch pressed again before its release was seen here: the
+    // earlier press was a short tap.
+    if (g_pedalHoldDownAt[slot][sw] != 0) {
+      g_pedalHoldDownAt[slot][sw] = 0;
+      pedalHoldEnd(g_pedalHoldAction[slot][sw], false);
+    }
+    uint8_t act = pedalPress(usbHidSideOfSlot(slot), sw);
+    if (act != PEDAL_HOLD_NONE) {
+      g_pedalHoldDownAt[slot][sw] = now ? now : 1;
+      g_pedalHoldAction[slot][sw] = act;
+    }
   }
 
-  // SELECT held long enough: leave preselect. One exit per press.
-  if (g_pedalSelectDownAt != 0) {
-    if (!g_usbHidSelectHeld) {
-      g_pedalSelectDownAt = 0;
-    } else if (g_preselActive && now - g_pedalSelectDownAt >= PEDAL_SELECT_EXIT_HOLD_MS) {
-      g_pedalSelectDownAt = 0;
-      preselExit();
+  // Watched presses: released → short, still down after the hold time →
+  // long. One end per press; a pedal unplugged mid-press gets neither.
+  for (int slot = 0; slot < USB_HID_SLOTS; ++slot) {
+    for (int sw = 1; sw <= 3; ++sw) {
+      uint32_t downAt = g_pedalHoldDownAt[slot][sw];
+      if (downAt == 0) continue;
+      if (!g_usbHid[slot].mounted) { g_pedalHoldDownAt[slot][sw] = 0; continue; }
+      bool held = ((g_usbHid[slot].held >> sw) & 1) != 0;
+      if (held && now - downAt < PEDAL_LONG_HOLD_MS) continue;
+      g_pedalHoldDownAt[slot][sw] = 0;
+      pedalHoldEnd(g_pedalHoldAction[slot][sw], held);
     }
   }
 }
@@ -5219,20 +5496,8 @@ static void handleInstantTouch(int x, int y) {
 }
 
 static void handleSequenceTouch(int x, int y) {
-  if (hit(seqPatLeft, x, y)) {
-    seqCurrentPattern = (seqCurrentPattern > 0) ? seqCurrentPattern - 1 : SEQ_PATTERN_COUNT - 1;
-    seqCurrentStep = 0;
-    handleTransposeChange(seqPatterns[seqCurrentPattern][seqCurrentStep]);
-    needContentRedraw = true;      // every slot value changes
-    return;
-  }
-  if (hit(seqPatRight, x, y)) {
-    seqCurrentPattern = (seqCurrentPattern < SEQ_PATTERN_COUNT - 1) ? seqCurrentPattern + 1 : 0;
-    seqCurrentStep = 0;
-    handleTransposeChange(seqPatterns[seqCurrentPattern][seqCurrentStep]);
-    needContentRedraw = true;
-    return;
-  }
+  if (hit(seqPatLeft, x, y))  { seqShiftPattern(-1); return; }
+  if (hit(seqPatRight, x, y)) { seqShiftPattern(+1); return; }
   if (hit(seqSave, x, y)) {
     g_seqSavePending = true;
     g_seqSaveUiState = SEQ_SAVE_UI_PENDING;
@@ -5242,22 +5507,8 @@ static void handleSequenceTouch(int x, int y) {
   }
   for (int i = 0; i < SEQ_STEP_COUNT; i++) {
     int oldStep = seqCurrentStep;
-    if (hit(seqSteps[i].up, x, y)) {
-      seqPatterns[seqCurrentPattern][i] = clampTranspose(seqPatterns[seqCurrentPattern][i] + 1);
-      seqCurrentStep = i;
-      handleTransposeChange(seqPatterns[seqCurrentPattern][i]);
-      if (oldStep != i) drawSeqSlot(oldStep);
-      drawSeqSlot(i);
-      return;
-    }
-    if (hit(seqSteps[i].down, x, y)) {
-      seqPatterns[seqCurrentPattern][i] = clampTranspose(seqPatterns[seqCurrentPattern][i] - 1);
-      seqCurrentStep = i;
-      handleTransposeChange(seqPatterns[seqCurrentPattern][i]);
-      if (oldStep != i) drawSeqSlot(oldStep);
-      drawSeqSlot(i);
-      return;
-    }
+    if (hit(seqSteps[i].up, x, y))   { seqAdjustStepValue(i, +1); return; }
+    if (hit(seqSteps[i].down, x, y)) { seqAdjustStepValue(i, -1); return; }
     if (hit(seqSteps[i].slot, x, y)) {
       seqCurrentStep = i;
       handleTransposeChange(seqPatterns[seqCurrentPattern][i]);
@@ -7290,6 +7541,7 @@ static void setDefaultConfig() {
   g_config.pedalRelayChannel = 16;
   g_config.pedalPrevCC       = 80;
   g_config.pedalNextCC       = 81;
+  g_config.pedalSwapLR       = false;
 }
 
 static bool loadDeviceConfigFromSD() {
@@ -7334,6 +7586,7 @@ static bool loadDeviceConfigFromSD() {
   if (doc["PedalRelayChannel"].is<int>())            g_config.pedalRelayChannel = (uint8_t)constrain((int)doc["PedalRelayChannel"], 1, 16);
   if (doc["PedalPrevCC"].is<int>())                  g_config.pedalPrevCC = (uint8_t)constrain((int)doc["PedalPrevCC"], 0, 127);
   if (doc["PedalNextCC"].is<int>())                  g_config.pedalNextCC = (uint8_t)constrain((int)doc["PedalNextCC"], 0, 127);
+  if (doc["PedalSwapLR"].is<bool>())                 g_config.pedalSwapLR = doc["PedalSwapLR"];
   Serial.printf("[CFG] loaded: app=%s base=%d input=%s splash=%d gsBoot=%d srcCh=%d\n",
                 g_config.defaultApp, g_config.transposeBase,
                 g_config.midiInputSource, g_config.showSplash ? 1 : 0,
@@ -7368,6 +7621,7 @@ static bool saveDeviceConfigToSD() {
   doc["PedalRelayChannel"]     = g_config.pedalRelayChannel;
   doc["PedalPrevCC"]           = g_config.pedalPrevCC;
   doc["PedalNextCC"]           = g_config.pedalNextCC;
+  doc["PedalSwapLR"]           = g_config.pedalSwapLR;
   // The SMF sequencer task reads the card through SdFat on the other core;
   // hold its lock for the duration of this SD.h write so the two filesystem
   // layers never interleave on the shared SPI bus (brief playback pause).
@@ -7439,9 +7693,9 @@ static AppMode      g_appBeforeOverlay  = APP_TRANSPOSE;
 static DisplayMode  g_modeBeforeOverlay = DIRECT_MODE;
 static PlayMode     g_playBeforeOverlay = PLAY_SRC;
 
-static const int CFG_ROWS = 21;
+static const int CFG_ROWS = 22;
 static const int CFG_ROWS_PER_PAGE = 4;
-static const int CFG_PAGES = 6;       // 21 fields / 4 per page = 6 (last page partially used)
+static const int CFG_PAGES = 6;       // 22 fields / 4 per page = 6 (last page partially used)
 static int g_configPage = 0;
 static const char* CFG_LABELS[CFG_ROWS] = {
   "DefaultApp",
@@ -7465,6 +7719,7 @@ static const char* CFG_LABELS[CFG_ROWS] = {
   "PedalRelayCh",
   "PedalPrevCC",
   "PedalNextCC",
+  "PedalSwapLR",
 };
 
 static void cfgCycleString(char* dst, size_t cap, const char* const* options, int n) {
@@ -7498,6 +7753,7 @@ static void cfgFormatValue(int row, char* out, size_t outSize) {
     case 18: snprintf(out, outSize, "%u", (unsigned)g_config.pedalRelayChannel); break;
     case 19: snprintf(out, outSize, "%u", (unsigned)g_config.pedalPrevCC); break;
     case 20: snprintf(out, outSize, "%u", (unsigned)g_config.pedalNextCC); break;
+    case 21: snprintf(out, outSize, "%s", g_config.pedalSwapLR ? "ON" : "OFF"); break;
     default: out[0] = '\0';
   }
 }
@@ -7529,6 +7785,7 @@ static void cfgCycleValue(int row) {
     case 18: g_config.pedalRelayChannel = (g_config.pedalRelayChannel >= 16) ? 1 : (uint8_t)(g_config.pedalRelayChannel + 1); break;
     case 19: g_config.pedalPrevCC       = (g_config.pedalPrevCC >= 127) ? 0 : (uint8_t)(g_config.pedalPrevCC + 1); break;
     case 20: g_config.pedalNextCC       = (g_config.pedalNextCC >= 127) ? 0 : (uint8_t)(g_config.pedalNextCC + 1); break;
+    case 21: g_config.pedalSwapLR       = !g_config.pedalSwapLR; break;
   }
 }
 
@@ -7967,6 +8224,14 @@ static void injectTouchPoint(int16_t x, int16_t y) {
   (void)x; (void)y;
 }
 
+// Hub port of the LEFT (side 0) / RIGHT (side 1) pedal, -1 = not plugged in.
+static int usbHidPortOfSide(int side) {
+  for (int k = 0; k < USB_HID_SLOTS; ++k) {
+    if (g_usbHid[k].mounted && usbHidSideOfSlot(k) == side) return g_usbHid[k].port;
+  }
+  return -1;
+}
+
 static void printUsbSerialStatus() {
   const char* pageLabel       = (midiManagePage == MIDI_PAGE_FILTER) ? "FILTER" : "MAPPER";
   const char* mapperPageLabel = (midiMapperEditPage == MAPPER_PAGE_SOURCE) ? "PG1" : "PG2";
@@ -7975,7 +8240,8 @@ static void printUsbSerialStatus() {
   Serial.printf(
     "OK STATUS app=%s mode=%s input=%s transpose=%d aoff=%d range=%d filter_bypass=%d mapper_bypass=%d "
     "filter_rule=%d/%d mapper_rule=%d/%d page=%s mapper_page=%s midi_in=%lu midi_out=%lu midi_in_real=%lu midi_out_real=%lu usb_in=%s cables=%u usb_drop=%lu usb_resub_fail=%lu usb_xfer_err=%lu usb_xfer_last=0x%02x usb_mounts=%lu pedal_relay=%d ch=%u prev_cc=%u next_cc=%u "
-    "usb_hid=%s hid_keys=%lu hid_last=0x%02x presel=%d presel_idx=%d\n",
+    "usb_hid=%s hid_pedals=%d pedal_dual=%d pedal_swap=%d hid_l_port=%d hid_r_port=%d pedal_last=%s "
+    "hid_keys=%lu hid_last=0x%02x presel=%d presel_idx=%d seq_pattern=%d seq_step=%d\n",
     getAppLabel(currentApp),
     getDisplayModeLabel(currentMode),
     inputLabel,
@@ -8000,11 +8266,19 @@ static void printUsbSerialStatus() {
     (unsigned)g_config.pedalRelayChannel,
     (unsigned)g_config.pedalPrevCC,
     (unsigned)g_config.pedalNextCC,
-    g_usbHidMounted ? "connected" : "disconnected",
+    (g_usbHid[0].mounted || g_usbHid[1].mounted) ? "connected" : "disconnected",
+    (g_usbHid[0].mounted ? 1 : 0) + (g_usbHid[1].mounted ? 1 : 0),
+    pedalDualActive() ? 1 : 0,
+    g_config.pedalSwapLR ? 1 : 0,
+    usbHidPortOfSide(0),
+    usbHidPortOfSide(1),
+    g_pedalLastSwitch,
     (unsigned long)g_usbHidKeyCount,
     (unsigned)g_usbHidLastKey,
     g_preselActive ? 1 : 0,
-    g_preselActive ? g_preselIdx : -1
+    g_preselActive ? g_preselIdx : -1,
+    seqCurrentPattern + 1,
+    seqCurrentStep + 1
   );
 }
 
@@ -8023,6 +8297,8 @@ static void printUsbSerialHelp() {
   Serial.println("SET MAPPER BYPASS [0|1] | ACTIVE | ENABLED <n> 0|1");
   Serial.println("LOAD TESTRULES");
   Serial.println("PEDAL PREV|NEXT|SELECT|EXIT");
+  Serial.println("PEDAL L1|L2|L3|R1|R2|R3 [LONG]");
+  Serial.println("PEDAL DUAL ON|OFF|AUTO");
   Serial.println("INFO SCREEN");
   Serial.println("OK HELP END");
 }
@@ -8078,18 +8354,42 @@ static void handleUsbSerialCommand(char* line) {
     return;
   }
 
-  // Pedal presses without a pedal, for bench checks. EXIT stands in for the
-  // long SELECT hold, which can't be faked from here.
+  // Pedal presses without a pedal, for bench checks. PREV / NEXT / SELECT
+  // keep their one-pedal meaning whatever is plugged in; EXIT just drops the
+  // red frame. L1..R3 go through the real switch layout (one pedal or two,
+  // SEQUENCE's own layout) as a tap, or with LONG as a long hold. DUAL ON /
+  // OFF forces the two- / one-pedal layout whatever is plugged in; AUTO
+  // follows the pedals mounted again.
   if (tokenEqualsIgnoreCase(cmd, "PEDAL")) {
-    char* p = strtok_r(nullptr, " \t", &save);
-    if      (p && tokenEqualsIgnoreCase(p, "PREV"))   pedalStep(-1);
-    else if (p && tokenEqualsIgnoreCase(p, "NEXT"))   pedalStep(+1);
-    else if (p && tokenEqualsIgnoreCase(p, "SELECT")) pedalSelect(millis());
-    else if (p && tokenEqualsIgnoreCase(p, "EXIT"))   { if (g_preselActive) preselExit(); }
-    else { Serial.println("ERR PEDAL requires PREV, NEXT, SELECT or EXIT"); return; }
-    Serial.printf("OK PEDAL transpose=%d presel=%d presel_idx=%d\n",
-                  (int)transposeValue, g_preselActive ? 1 : 0,
-                  g_preselActive ? g_preselIdx : -1);
+    char* p   = strtok_r(nullptr, " \t", &save);
+    char* mod = strtok_r(nullptr, " \t", &save);
+    if (!p) { Serial.println("ERR PEDAL requires PREV|NEXT|SELECT|EXIT|L1..R3|DUAL"); return; }
+    if      (tokenEqualsIgnoreCase(p, "PREV"))   { preselSyncMode(); pedalStep(-1); }
+    else if (tokenEqualsIgnoreCase(p, "NEXT"))   { preselSyncMode(); pedalStep(+1); }
+    else if (tokenEqualsIgnoreCase(p, "SELECT")) { preselSyncMode(); pedalSelect(); }
+    else if (tokenEqualsIgnoreCase(p, "EXIT"))   { if (g_preselActive) preselExit(); }
+    else if (tokenEqualsIgnoreCase(p, "DUAL")) {
+      if      (mod && tokenEqualsIgnoreCase(mod, "ON"))   g_pedalDualOverride = 1;
+      else if (mod && tokenEqualsIgnoreCase(mod, "OFF"))  g_pedalDualOverride = 0;
+      else if (mod && tokenEqualsIgnoreCase(mod, "AUTO")) g_pedalDualOverride = -1;
+      else { Serial.println("ERR PEDAL DUAL requires ON, OFF or AUTO"); return; }
+      preselSyncMode();
+    } else if ((p[0] == 'L' || p[0] == 'l' || p[0] == 'R' || p[0] == 'r') &&
+               p[1] >= '1' && p[1] <= '3' && p[2] == '\0') {
+      int  side   = (p[0] == 'R' || p[0] == 'r') ? 1 : 0;
+      bool isLong = (mod != nullptr) && tokenEqualsIgnoreCase(mod, "LONG");
+      if (!pedalVirtualPress(side, p[1] - '0', isLong)) {
+        Serial.println("ERR PEDAL R1..R3 need the two-pedal layout (PEDAL DUAL ON)");
+        return;
+      }
+    } else {
+      Serial.println("ERR PEDAL requires PREV|NEXT|SELECT|EXIT|L1..R3|DUAL");
+      return;
+    }
+    Serial.printf("OK PEDAL mode=%s transpose=%d presel=%d presel_idx=%d dual=%d seq_pattern=%d seq_step=%d\n",
+                  getDisplayModeLabel(currentMode), (int)transposeValue,
+                  g_preselActive ? 1 : 0, g_preselActive ? g_preselIdx : -1,
+                  pedalDualActive() ? 1 : 0, seqCurrentPattern + 1, seqCurrentStep + 1);
     return;
   }
 
